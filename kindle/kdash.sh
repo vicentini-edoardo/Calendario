@@ -1,8 +1,9 @@
 #!/bin/sh
 # Kindle dashboard (deep-sleep mode with RTC alarm).
-# The Kindle sleeps (suspend-to-RAM, WiFi off) and is woken by the pmic RTC alarm (rtc1) exactly when a new
-# 6-hour slot (06/12/18/24 Europe/Madrid, +OFFSET) starts. On wake: WiFi on, download the new image,
-# draw it with eips, stay awake ~AWAKE s (SSH possible), WiFi off, arm the next alarm, suspend again.
+# The Kindle sleeps (suspend-to-RAM, WiFi off) and is woken by the pmic RTC alarm (rtc1) when a new
+# 6-hour slot (06/12/18/24 Europe/Madrid, +OFFSET) starts: one WiFi connection per slot. GitHub renders the
+# images in advance, so <url>.<slot id> is already there; the Kindle downloads it, draws it and suspends again.
+# If you wake it with the power button it keeps WiFi on for AWAKE s (SSH possible).
 # The OS screensaver is disabled (preventScreenSaver) because this script controls suspend itself.
 # Debug: touch /mnt/us/kdash/stay to keep the Kindle awake with WiFi on; /mnt/us/kdash/maxwait (seconds) caps the alarm.
 trap '' HUP
@@ -12,8 +13,6 @@ PID=/tmp/kdash.pid
 TZSPEC="CET-1CEST,M3.5.0,M10.5.0/3"
 OFFSET=300
 AWAKE=60
-RETRY=900
-STALE_MAX=3
 RTC=/sys/class/rtc/rtc1/wakealarm
 [ -f $PID ] && kill -0 "$(cat $PID)" 2>/dev/null && exit 0
 echo $$ > $PID
@@ -36,89 +35,82 @@ slot_id() {
   echo "$1-$(( h / 6 ))"
 }
 
+wifi() { lipc-set-prop com.lab126.wifid enable $1 2>/dev/null; }
+
 wifi_wait() {
   n=0
-  while [ $n -lt 20 ]; do
+  while [ $n -lt 30 ]; do
     [ "$(lipc-get-prop com.lab126.wifid cmState 2>/dev/null)" = "CONNECTED" ] && return 0
-    n=$((n+1)); sleep 3
+    n=$((n+1)); sleep 2
   done
   return 1
 }
 
+# download the image rendered for slot $1 (-f: a missing file is an error, not a "404" page saved as PNG)
 do_update() {
-  wifi_wait
-  URL=$(cat $D/url); ok=0; t=0; accept=0
-  # the image must have been rendered for the current slot (marker file next to the PNG), else it is stale
-  want=$(slot_id)
-  while [ $t -lt 3 ] && [ $ok -eq 0 ]; do
-    rm -f /tmp/kdash.png.new
-    got=$($D/curl -sS -m 30 --cacert $D/cacert.pem "$URL.slot" 2>/dev/null)
-    if [ "$got" != "$want" ]; then
-      # GitHub cron can be late/dropped: after STALE_MAX stale attempts for this slot, accept the newest image anyway
-      n=0; [ "$(cut -d: -f1 $D/stale 2>/dev/null)" = "$want" ] && n=$(cut -d: -f2 $D/stale)
-      n=$((n+1)); echo "$want:$n" > $D/stale
-      log "stale image (have=$got want=$want try=$n)"
-      [ -z "$got" ] && return 1
-      [ $n -lt $STALE_MAX ] && return 1
-      [ "$got" = "$(cat $D/last_id 2>/dev/null)" ] && return 1
-      accept=1
-    fi
-    if $D/curl -sS -m 40 --cacert $D/cacert.pem -o /tmp/kdash.png.new "$URL" && [ -s /tmp/kdash.png.new ]; then ok=1; else t=$((t+1)); sleep 5; fi
-  done
-  if [ $ok -eq 1 ]; then
-    mv /tmp/kdash.png.new /tmp/kdash.png
-    cp /tmp/kdash.png $SS.new && mv $SS.new $SS
-    # stale image accepted as fallback: remember its slot so it is not re-downloaded, but keep retrying for the fresh one
-    if [ $accept -eq 1 ]; then echo "$got" > $D/last_id; log "accepted stale image slot=$got (want=$want)"; return 1; fi
-    return 0
-  fi
-  return 1
+  wifi 1
+  wifi_wait || { log "wifi not connected"; return 1; }
+  rm -f /tmp/kdash.png.new
+  $D/curl -sS -f -m 40 --cacert $D/cacert.pem -o /tmp/kdash.png.new "$(cat $D/url).$1" 2>/dev/null && [ -s /tmp/kdash.png.new ] || return 1
+  mv /tmp/kdash.png.new /tmp/kdash.png
+  cp /tmp/kdash.png $SS.new && mv $SS.new $SS
 }
 
-FAILED=0
+FAILS=0; FAILID=; NEW=0
 check() {
-  FAILED=0
+  NEW=0
   id=$(slot_id)
   [ -z "$id" ] && return
-  [ "$id" = "$(cat $D/last_id 2>/dev/null)" ] && return
-  if do_update; then
+  [ "$id" = "$FAILID" ] || FAILS=0
+  [ "$id" = "$(cat $D/last_id 2>/dev/null)" ] && { FAILS=0; return; }
+  if do_update $id; then
+    FAILS=0; NEW=1
     echo "$id" > $D/last_id
     log "updated slot=$id batt=$(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)"
   else
-    FAILED=1
-    log "fetch failed slot=$id (retry in ${RETRY}s)"
+    FAILS=$((FAILS+1)); FAILID=$id
+    log "fetch failed slot=$id (try $FAILS)"
   fi
 }
 
-# seconds to sleep: until next slot boundary + OFFSET + margin (or RETRY after a failed fetch)
+# seconds to sleep: until next slot boundary + OFFSET + margin; after a failed fetch retry once after 15 min
+# and once more an hour later, then give up until the next slot
 next_wait() {
-  [ $FAILED -eq 1 ] && { echo $RETRY; return; }
   i=$(into_slot)
   if [ $i -lt $OFFSET ]; then w=$(( OFFSET - i + 30 )); else w=$(( 21600 - i + OFFSET + 30 )); fi
+  r=$w
+  [ $FAILS -eq 1 ] && r=900
+  [ $FAILS -eq 2 ] && r=3600
+  [ $r -lt $w ] && w=$r
   echo $w
 }
 
 sleep ${KDASH_BOOT_WAIT:-45}
+MANUAL=1   # boot and power-button wake-ups; 0 when woken by our own alarm
 while true; do
   lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null
   # stop the Kindle UI: its status bar would otherwise be repainted over the top of the image
   /etc/init.d/framework stop >/dev/null 2>&1
-  lipc-set-prop com.lab126.wifid enable 1 2>/dev/null
+  [ $MANUAL -eq 1 ] && wifi 1
   check
-  # (re)draw the current image: after a resume the framework may have repainted the screen
-  [ -f $SS ] && /usr/sbin/eips -f -g $SS
-  sleep $AWAKE
+  # redraw only when needed: new image, or a manual wake (the screen may have been repainted)
+  [ $((NEW + MANUAL)) -gt 0 ] && [ -f $SS ] && /usr/sbin/eips -f -g $SS
+  [ $MANUAL -eq 1 ] && sleep $AWAKE
+  [ -f $D/stay ] && wifi 1
   while [ -f $D/stay ]; do sleep 20; done
   sleep 5   # let the e-ink finish before suspending
-  lipc-set-prop com.lab126.wifid enable 0 2>/dev/null
+  wifi 0
   sleep 3
   W=$(next_wait)
   [ -f $D/maxwait ] && M=$(cat $D/maxwait) && [ "$W" -gt "$M" ] && W=$M
   echo 0 > $RTC
   echo "+$W" > $RTC
   log "suspend for ${W}s"
+  ALARM=$(( $(date +%s) + W ))
   sync
   echo mem > /sys/power/state
-  log "resumed"
+  MANUAL=0
+  [ "$(date +%s)" -lt $((ALARM - 30)) ] && MANUAL=1
+  log "resumed (manual=$MANUAL)"
   sleep 3
 done

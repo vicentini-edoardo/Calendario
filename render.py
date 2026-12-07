@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render a 600x800 greyscale weather + calendar screen for a Kindle 4."""
-import calendar, json, sys, datetime as dt
+import calendar, json, sys, time, datetime as dt
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import requests, icalendar, recurring_ical_events
@@ -73,15 +73,23 @@ def icon(d, kind, cx, cy, s):
         if kind == "storm":
             d.polygon([(cx+s*0.1, cy+s*0.2), (cx-s*0.2, cy+s*0.75), (cx, cy+s*0.65), (cx-s*0.1, cy+s*1.05), (cx+s*0.3, cy+s*0.5), (cx+s*0.1, cy+s*0.55)], fill=0)
 
-def get_weather():
-    r = requests.get("https://api.open-meteo.com/v1/forecast", timeout=20, params={
+def fetch_weather():
+    r = requests.get("https://api.open-meteo.com/v1/forecast", timeout=30, params={
         "latitude": CFG["lat"], "longitude": CFG["lon"], "timezone": CFG["timezone"],
-        "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m,relative_humidity_2m",
         "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum",
         "hourly": "temperature_2m,precipitation_probability,precipitation,weather_code",
-        "forecast_days": 2})
+        "forecast_days": 9})   # the last pre-rendered slot is 7 days ahead and also needs its "tomorrow"
     r.raise_for_status()
     return r.json()
+
+def get_weather(tries=4, pause=30):
+    """Open-Meteo often times out from GitHub's runners (about 1 run in 7), so try a few times."""
+    for i in range(tries):
+        try:
+            return fetch_weather()
+        except requests.RequestException:
+            if i == tries - 1: raise
+            time.sleep(pause)
 
 def get_events(start, end):
     out = []
@@ -138,24 +146,35 @@ def fit(d, text, f, maxw):
     while text and d.textlength(text + "…", font=f) > maxw: text = text[:-1]
     return text + "…"
 
-def render(out_path):
-    now = dt.datetime.now(TZ); today = now.date()
-    try:
-        wx = get_weather(); wx_err = None
-    except Exception as ex:
-        wx, wx_err = None, str(ex)
-    month_start = today.replace(day=1)
-    horizon = today + dt.timedelta(days=60)
-    try:
-        events = get_events(dt.datetime.combine(month_start, dt.time(), TZ), dt.datetime.combine(horizon, dt.time(), TZ))
-        ev_err = None
-    except Exception as ex:
-        events, ev_err = [], str(ex)
+SLOTS_AHEAD = 28   # pre-render 7 days of 6h slots: if GitHub stops updating, the Kindle keeps using the last good data
 
+def slot_starts(now):
+    """Start of the current 6h slot and of the next SLOTS_AHEAD ones (local wall time)."""
+    first = now.replace(hour=now.hour // 6 * 6, minute=0, second=0, microsecond=0)
+    return [first + dt.timedelta(hours=6 * i) for i in range(SLOTS_AHEAD + 1)]
+
+def slot_id(when):
+    return f"{when:%Y%m%d}-{when.hour // 6}"
+
+def get_data(slots):
+    """Weather and events, or exit: a failed run publishes nothing, so the last good images stay online."""
+    start = slots[0].date().replace(day=1)
+    horizon = slots[-1].date() + dt.timedelta(days=60)
+    try:
+        wx = get_weather()
+        events = get_events(dt.datetime.combine(start, dt.time(), TZ), dt.datetime.combine(horizon, dt.time(), TZ))
+    except Exception as ex:
+        # only the error type: the message can contain the private calendar URL and Actions logs are public
+        sys.exit(f"fetch failed ({type(ex).__name__}), nothing published")
+    return wx, events
+
+def draw_screen(when, now, wx, events):
+    """Screen for the slot starting at `when`, generated at `now`."""
+    today = when.date()
     img = Image.new("L", (W, H), 255); d = ImageDraw.Draw(img)
     # Header
     d.text((24, 14), f"{GIORNI_LUNGHI[today.weekday()]} {today.day} {MESI[today.month]}", font=font(34, True), fill=0)
-    d.text((W-24, 24), now.strftime("%H:%M"), font=font(22), fill=90, anchor="ra")
+    d.text((W-24, 24), f"agg. {now.day}/{now.month} {now:%H:%M}", font=font(22), fill=90, anchor="ra")
     d.line([24, 62, W-24, 62], fill=0, width=3)
 
     # Lunch (priority calendar)
@@ -184,39 +203,38 @@ def render(out_path):
     y += BH + 12
 
     # Weather: today
-    if wx:
-        c = wx["current"]; dly = wx["daily"]; desc, ic = wmo(c["weather_code"])
-        icon(d, ic, 70, y+52, 46)
-        d.text((135, y-4), f"{round(c['temperature_2m'])}°", font=font(78, True), fill=0)
-        d.text((290, y+4), f"{CFG['city']} · {desc}", font=font(22, True), fill=0)
-        d.text((290, y+36), f"Min {round(dly['temperature_2m_min'][0])}°   Max {round(dly['temperature_2m_max'][0])}°", font=font(30, True), fill=0)
-        d.text((290, y+76), f"Pioggia oggi {dly['precipitation_probability_max'][0]}% · {dly['precipitation_sum'][0]:.1f} mm", font=font(18), fill=40)
-        y += 112
-        bands = band_stats(wx, today)
-        cols = [dict(bd, label=bd["name"], sub=f"{bd['a']}–{bd['b']}") for bd in bands]
-        tom = dt.date.fromisoformat(dly["time"][1])
-        cols.append({"label": "Domani", "sub": GIORNI[tom.weekday()] + f" {tom.day}/{tom.month}", "a": -1, "b": -1, "tom": True,
-                        "tmin": dly["temperature_2m_min"][1], "tmax": dly["temperature_2m_max"][1],
-                        "pp": dly["precipitation_probability_max"][1], "mm": dly["precipitation_sum"][1],
-                        "code": dly["weather_code"][1]})
-        n = len(cols); cw = (W-48)/n
-        d.line([24, y, W-24, y], fill=170, width=1)
-        for i, bd in enumerate(cols):
-            x0 = 24 + cw*i; cx = x0 + cw/2
-            if i: d.line([x0, y+6, x0, y+156], fill=200, width=1)
-            now_in = bd["a"] <= now.hour < bd["b"]
-            if now_in or bd.get("tom"):
-                d.rounded_rectangle([x0+5, y+6, x0+cw-5, y+30], radius=6, fill=0 if now_in else 255, outline=0, width=2)
-            d.text((cx, y+9), bd["label"], font=font(15, True), fill=255 if now_in else 0, anchor="ma")
-            d.text((cx, y+34), bd["sub"], font=font(14), fill=70, anchor="ma")
-            icon(d, wmo(bd["code"])[1], cx, y+82, 22)
-            d.text((cx, y+110), f"{round(bd['tmin'])}°/{round(bd['tmax'])}°", font=font(18, True), fill=0, anchor="ma")
-            d.text((cx, y+133), f"{bd['pp']}% · {bd['mm']:.1f}mm", font=font(14), fill=40, anchor="ma")
-        y += 162
-    else:
-        d.text((24, y+10), "Meteo non disponibile", font=font(24, True), fill=0)
-        d.text((24, y+44), (wx_err or "")[:70], font=font(14), fill=90)
-        y += 100
+    # forecast for the middle of the slot: the image is shown for 6 hours and may be generated well before
+    hly = wx["hourly"]; dly = wx["daily"]
+    h = hly["time"].index(f"{today.isoformat()}T{BANDS[when.hour // 6][3]:02d}:00")
+    di = dly["time"].index(today.isoformat())
+    desc, ic = wmo(hly["weather_code"][h])
+    icon(d, ic, 70, y+52, 46)
+    d.text((135, y-4), f"{round(hly['temperature_2m'][h])}°", font=font(78, True), fill=0)
+    d.text((290, y+4), f"{CFG['city']} · {desc}", font=font(22, True), fill=0)
+    d.text((290, y+36), f"Min {round(dly['temperature_2m_min'][di])}°   Max {round(dly['temperature_2m_max'][di])}°", font=font(30, True), fill=0)
+    d.text((290, y+76), f"Pioggia oggi {dly['precipitation_probability_max'][di]}% · {dly['precipitation_sum'][di]:.1f} mm", font=font(18), fill=40)
+    y += 112
+    bands = band_stats(wx, today)
+    cols = [dict(bd, label=bd["name"], sub=f"{bd['a']}–{bd['b']}") for bd in bands]
+    tom = dt.date.fromisoformat(dly["time"][di+1])
+    cols.append({"label": "Domani", "sub": GIORNI[tom.weekday()] + f" {tom.day}/{tom.month}", "a": -1, "b": -1, "tom": True,
+                    "tmin": dly["temperature_2m_min"][di+1], "tmax": dly["temperature_2m_max"][di+1],
+                    "pp": dly["precipitation_probability_max"][di+1], "mm": dly["precipitation_sum"][di+1],
+                    "code": dly["weather_code"][di+1]})
+    n = len(cols); cw = (W-48)/n
+    d.line([24, y, W-24, y], fill=170, width=1)
+    for i, bd in enumerate(cols):
+        x0 = 24 + cw*i; cx = x0 + cw/2
+        if i: d.line([x0, y+6, x0, y+156], fill=200, width=1)
+        now_in = bd["a"] <= when.hour < bd["b"]
+        if now_in or bd.get("tom"):
+            d.rounded_rectangle([x0+5, y+6, x0+cw-5, y+30], radius=6, fill=0 if now_in else 255, outline=0, width=2)
+        d.text((cx, y+9), bd["label"], font=font(15, True), fill=255 if now_in else 0, anchor="ma")
+        d.text((cx, y+34), bd["sub"], font=font(14), fill=70, anchor="ma")
+        icon(d, wmo(bd["code"])[1], cx, y+82, 22)
+        d.text((cx, y+110), f"{round(bd['tmin'])}°/{round(bd['tmax'])}°", font=font(18, True), fill=0, anchor="ma")
+        d.text((cx, y+133), f"{bd['pp']}% · {bd['mm']:.1f}mm", font=font(14), fill=40, anchor="ma")
+    y += 162
     d.line([24, y, W-24, y], fill=0, width=3)
 
     # Month grid (regular calendar only)
@@ -251,29 +269,36 @@ def render(out_path):
     ey = gy + 8
     d.text((24, ey), "Prossimi eventi", font=font(20, True), fill=0)
     ey += 30
-    if ev_err:
-        d.text((24, ey), "Calendario non disponibile", font=font(18), fill=90)
-    else:
-        shown = 0; last_day = None
-        for day in sorted(k for k in by_day if k >= today):
-            for ev in by_day[day]:
-                if ey > H - 28: break
-                if day != last_day:
-                    label = "Oggi" if day == today else ("Domani" if day == today + dt.timedelta(days=1) else f"{GIORNI[day.weekday()].capitalize()} {day.day}/{day.month}")
-                    d.text((24, ey), label, font=font(16, True), fill=70); last_day = day
-                t = "" if ev["allday"] else ev["start"].strftime("%H:%M") + "  "
-                d.text((130, ey-1), fit(d, t + ev["title"], font(18), W-24-130), font=font(18), fill=0)
-                ey += 25; shown += 1
-        if shown == 0:
-            d.text((24, ey), "Nessun evento in programma", font=font(18), fill=90)
+    shown = 0; last_day = None
+    for day in sorted(k for k in by_day if k >= today):
+        for ev in by_day[day]:
+            if ey > H - 28: break
+            if day != last_day:
+                label = "Oggi" if day == today else ("Domani" if day == today + dt.timedelta(days=1) else f"{GIORNI[day.weekday()].capitalize()} {day.day}/{day.month}")
+                d.text((24, ey), label, font=font(16, True), fill=70); last_day = day
+            t = "" if ev["allday"] else ev["start"].strftime("%H:%M") + "  "
+            d.text((130, ey-1), fit(d, t + ev["title"], font(18), W-24-130), font=font(18), fill=0)
+            ey += 25; shown += 1
+    if shown == 0:
+        d.text((24, ey), "Nessun evento in programma", font=font(18), fill=90)
     # Quantize to 16 greys, save
     full = Image.new("L", (W, H + TOP), 255)
     full.paste(img, (0, TOP))
-    img = full.point(lambda p: (p // 16) * 17)
-    img.save(out_path, "PNG", optimize=True)
-    # marker with the 6h slot this image belongs to (the Kindle checks it to detect a stale image)
-    open(str(out_path) + ".slot", "w").write(f"{now:%Y%m%d}-{now.hour // 6}")
-    print("saved", out_path, "| weather:", "ok" if wx else wx_err, "| events:", len(events) if not ev_err else ev_err)
+    return full.point(lambda p: (p // 16) * 17)
+
+def render(out_path):
+    now = dt.datetime.now(TZ)
+    slots = slot_starts(now)
+    data = get_data(slots)
+    # one file per slot, <image>.<slot id>: the Kindle downloads the one for the slot it is in
+    for i, when in enumerate(slots):
+        img = draw_screen(when, now, *data)
+        img.save(f"{out_path}.{slot_id(when)}", "PNG", optimize=True)
+        if i == 0:
+            img.save(out_path, "PNG", optimize=True)
+    # marker with the slot of <image> itself (used by older kdash.sh versions)
+    open(str(out_path) + ".slot", "w").write(slot_id(slots[0]))
+    print("saved", len(slots), "slots from", slot_id(slots[0]), "| events:", len(data[1]))
 
 if __name__ == "__main__":
     render(sys.argv[1] if len(sys.argv) > 1 else str(HERE / "screen.png"))
