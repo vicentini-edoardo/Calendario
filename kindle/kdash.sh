@@ -95,7 +95,12 @@ while true; do
   check
   # redraw only when needed: new image, or a manual wake (the screen may have been repainted)
   [ $((NEW + MANUAL)) -gt 0 ] && [ -f $SS ] && /usr/sbin/eips -f -g $SS
-  [ $MANUAL -eq 1 ] && sleep $AWAKE
+  if [ $MANUAL -eq 1 ]; then
+    sleep $AWAKE
+    # after a hard reboot the clock can be days off until WiFi syncs it: check again with the corrected time
+    FAILS=0; check
+    [ $NEW -eq 1 ] && /usr/sbin/eips -f -g $SS
+  fi
   [ -f $D/stay ] && wifi 1
   while [ -f $D/stay ]; do sleep 20; done
   sleep 5   # let the e-ink finish before suspending
