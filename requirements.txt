@@ -1,4 +1,14 @@
-pillow
-icalendar
-recurring-ical-events
-requests
+# pinned: an unattended run must not break because of a new release
+pillow==13.0.0
+icalendar==7.3.3
+recurring-ical-events==3.10.3
+requests==2.34.2
+# indirect
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.22
+python-dateutil==4.0.0
+typing-extensions==4.16.0
+tzdata==2026.6
+urllib3==2.8.1
+x-wr-timezone==3.0.0
