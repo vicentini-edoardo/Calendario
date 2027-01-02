@@ -3,10 +3,13 @@
 # The Kindle sleeps (suspend-to-RAM, WiFi off) and is woken by the pmic RTC alarm (rtc1) when a new
 # 6-hour slot (06/12/18/24 Europe/Madrid, +OFFSET) starts. GitHub renders the images in advance as <url>.<slot id>:
 # each WiFi connection downloads the current slot and the next AHEAD ones into cache/, then WiFi goes off at once.
-# The midnight slot is drawn from the cache without WiFi; the cache is also the fallback when the network is down.
+# Once a day (the 06 slot, or a manual wake) it is the next WEEK ones: the cache is the fallback when the network is
+# down, and images rendered more than a day before their slot carry a "DATI FERMI" banner (see render.py).
+# The midnight slot is drawn from the cache without WiFi. Under LOWBATT % a notice is written at the bottom.
 # The power button (or a boot) always downloads the newest images and keeps WiFi on for AWAKE s (SSH possible).
 # The OS screensaver is disabled (preventScreenSaver) because this script controls suspend itself.
 # Debug: touch /mnt/us/kdash/stay to keep the Kindle awake with WiFi on; /mnt/us/kdash/maxwait (seconds) caps the alarm.
+# New WiFi network: touch /mnt/us/kdash/setup and reboot.
 trap '' HUP
 D=/mnt/us/kdash
 C=$D/cache
@@ -16,6 +19,8 @@ TZSPEC="CET-1CEST,M3.5.0,M10.5.0/3"
 OFFSET=300
 AWAKE=60
 AHEAD=4
+WEEK=28
+LOWBATT=15
 RTC=/sys/class/rtc/rtc1/wakealarm
 [ -f $PID ] && kill -0 "$(cat $PID)" 2>/dev/null && exit 0
 echo $$ > $PID
@@ -74,27 +79,35 @@ show() {
   cp $C/$1.png $SS.new && mv $SS.new $SS && NEW=1
 }
 
-# get <url>.<id> for every id given, over a single connection; the files count only if all of them arrived
+# get <url>.<id> for every id given, in order over a single connection, stopping at the first error
 # (-f: a missing file is an error, not a "404" page saved as PNG)
 fetch() {
-  rm -rf $C/new; mkdir -p $C/new
-  u=$(cat $D/url); set -- "$@" --
+  mkdir -p $C/new; rm -f $C/new/*.png
+  first=$1; u=$(cat $D/url); set -- "$@" --
   while [ "$1" != -- ]; do i=$1; shift; set -- "$@" -o $C/new/$i.png "$u.$i"; done
   shift
-  $D/curl -sS -f --fail-early -m 40 --cacert $D/cacert.pem "$@" 2>/dev/null && mv $C/new/*.png $C/
+  if ! $D/curl -sS -f --fail-early -m 40 --cacert $D/cacert.pem "$@" 2>/dev/null; then
+    # the last file may be incomplete, the ones before it are fine (the names sort by date)
+    part=; for f in $C/new/*.png; do part=$f; done
+    rm -f "$part"
+  fi
+  [ -s $C/new/$first.png ] && mv $C/new/*.png $C/
 }
 
-# download slot $1 and the next AHEAD ones (only $1 if some of the others are not online)
+# download slot $1 and the next ones (only $1 if that fails)
 do_update() {
+  ahead=$AHEAD
+  case $1 in *-1) ahead=$WEEK ;; esac
+  [ $MANUAL -eq 1 ] && ahead=$WEEK
   ids=$1; i=$1; k=0
-  while [ $k -lt $AHEAD ]; do i=$(next_id $i); ids="$ids $i"; k=$((k+1)); done
+  while [ $k -lt $ahead ]; do i=$(next_id $i); ids="$ids $i"; k=$((k+1)); done
   wifi 1
   if wifi_wait; then fetch $ids || fetch $1; ok=$?; else log "wifi not connected"; ok=1; fi
   [ $MANUAL -eq 1 ] || wifi 0
   [ $ok -eq 0 ] || return 1
   for f in $C/*.png; do
     i=${f##*/}; i=${i%.png}
-    case " $ids " in *" $i "*) ;; *) rm -f $f ;; esac
+    [ "${i%-*}${i#*-}" -lt "${1%-*}${1#*-}" ] && rm -f "$f"   # past slots
   done
   show $1
 }
@@ -127,7 +140,13 @@ check() {
     show $id && log "using cached slot=$id"
   fi
 }
-draw() { [ -f $SS ] && /usr/sbin/eips -f -g $SS; }
+draw() {
+  [ -f $SS ] || return
+  /usr/sbin/eips -f -g $SS
+  b=$(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)
+  # text row 39 is the last one (20 px), which render.py leaves free
+  [ "${b:-100}" -le $LOWBATT ] && /usr/sbin/eips 5 39 "*** BATTERIA $b% - METTIMI IN CARICA ***"
+}
 
 # seconds to sleep: until next slot boundary + OFFSET + margin; after a failed fetch retry once after 15 min
 # and once more an hour later, then give up until the next slot
@@ -143,6 +162,16 @@ next_wait() {
 
 mkdir -p $C
 sleep ${KDASH_BOOT_WAIT:-45}
+# new WiFi network: with this file present the next boot leaves the normal Kindle UI running until it is connected
+# (15 min at most), so the network can be chosen in Settings
+if [ -f $D/setup ]; then
+  rm -f $D/setup
+  log "setup: waiting for wifi"
+  wifi 1; k=0
+  while [ $k -lt 15 ] && ! wifi_wait; do k=$((k+1)); done
+  log "setup: done"
+  sleep 15
+fi
 MANUAL=1   # boot and power-button wake-ups; 0 when woken by our own alarm
 while true; do
   lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null

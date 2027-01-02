@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render a 600x800 greyscale weather + calendar screen for a Kindle 4."""
-import calendar, json, sys, time, datetime as dt
+import json, sys, time, datetime as dt
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import requests, icalendar, recurring_ical_events
@@ -158,7 +158,7 @@ def slot_id(when):
 
 def get_data(slots):
     """Weather and events, or exit: a failed run publishes nothing, so the last good images stay online."""
-    start = slots[0].date().replace(day=1)
+    start = slots[0].date() - dt.timedelta(days=7)   # the grid starts on Monday of the current week
     horizon = slots[-1].date() + dt.timedelta(days=60)
     try:
         wx = get_weather()
@@ -167,6 +167,32 @@ def get_data(slots):
         # only the error type: the message can contain the private calendar URL and Actions logs are public
         sys.exit(f"fetch failed ({type(ex).__name__}), nothing published")
     return wx, events
+
+STALE_AFTER = dt.timedelta(hours=24)
+MESI_BREVI = ["", "gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"]
+
+def num(x):
+    return f"{x:.1f}".replace(".", ",")
+
+def trange(lo, hi):
+    lo, hi = round(lo), round(hi)
+    return f"{lo}°" if lo == hi else f"{lo}°/{hi}°"
+
+def upcoming(events, today):
+    """(label, title) of the regular events still to come: one row per event, however many days it lasts."""
+    rows = []
+    for ev in events:
+        days = list(event_days(ev)); a, b = days[0], days[-1]
+        if b < today: continue
+        if a < b and a <= today: label = "Fino a oggi" if b == today else f"Fino al {b.day}/{b.month}"
+        elif a < b: label = f"{a.day}/{a.month}–{b.day}/{b.month}"
+        elif a == today: label = "Oggi"
+        elif a == today + dt.timedelta(days=1): label = "Domani"
+        else: label = f"{GIORNI[a.weekday()].capitalize()} {a.day}/{a.month}"
+        t = "" if ev["allday"] else ev["start"].strftime("%H:%M") + "  "
+        # by day; within a day timed events first, then all-day ones, then those already under way
+        rows.append(((max(a, today), a < today, ev["allday"], t), label, t + ev["title"]))
+    return [r[1:] for r in sorted(rows, key=lambda r: r[0])]
 
 def draw_screen(when, now, wx, events):
     """Screen for the slot starting at `when`, generated at `now`."""
@@ -177,30 +203,40 @@ def draw_screen(when, now, wx, events):
     d.text((W-24, 24), f"agg. {now.day}/{now.month} {now:%H:%M}", font=font(22), fill=90, anchor="ra")
     d.line([24, 62, W-24, 62], fill=0, width=3)
 
-    # Lunch (priority calendar)
     y = 70
+    # this image was rendered long before its slot: it is only on screen because nothing newer got through
+    if when - now > STALE_AFTER:
+        d.rectangle([0, 61, W, 97], fill=0)
+        d.text((W/2, 80), f"DATI FERMI AL {now.day}/{now.month} · CONTROLLA IL WIFI", font=font(21, True), fill=255, anchor="mm")
+        y = 106
+
+    # Lunch (priority calendar); at the weekend, Monday's
     lunch_day = today
-    while lunch_day.weekday() >= 5 or (lunch_day == today and not any(e["prio"] and lunch_day in set(event_days(e)) for e in events) and lunch_day.weekday() < 5 and False):
-        lunch_day += dt.timedelta(days=1)
+    while lunch_day.weekday() >= 5: lunch_day += dt.timedelta(days=1)
     lunch = [e for e in events if e["prio"] and lunch_day in set(event_days(e))]
-    BH = 128
-    d.rounded_rectangle([24, y, W-24, y+BH], radius=10, outline=0, width=4)
     lab = "PRANZO OGGI" if lunch_day == today else f"PRANZO {GIORNI[lunch_day.weekday()].upper()} {lunch_day.day}/{lunch_day.month}"
     tw = int(d.textlength(lab, font=font(17, True))) + 24
-    d.rounded_rectangle([24, y, 24+tw, y+28], radius=10, fill=0)
-    d.rectangle([24, y+14, 24+tw, y+28], fill=0)
-    d.text((36, y+4), lab, font=font(17, True), fill=255)
     if lunch:
+        BH = 124
+        d.rounded_rectangle([24, y, W-24, y+BH], radius=10, outline=0, width=4)
+        d.rounded_rectangle([24, y, 24+tw, y+28], radius=10, fill=0)
+        d.rectangle([24, y+14, 24+tw, y+28], fill=0)
+        d.text((36, y+4), lab, font=font(17, True), fill=255)
         txt = lunch[0]["title"].replace("Comedor:", "").strip()
         parts = [p.strip() for p in txt.split(" / ")]
-        ly = y + 36
-        for k, p in enumerate(parts[:2]):
-            for ln in wrap(d, ("1° " if k == 0 else "2° ") + p, font(19, True), W-72, 2):
-                d.text((38, ly), ln, font=font(19, True), fill=0); ly += 24
+        dishes = [("1° " if k == 0 else "2° ") + p for k, p in enumerate(parts[:2])]
+        size, step, ly = 19, 24, y + 36
+        if sum(len(wrap(d, p, font(size, True), W-72, 2)) for p in dishes) > 3: size, step, ly = 17, 21, y + 32
+        for p in dishes:
+            for ln in wrap(d, p, font(size, True), W-72, 2):
+                d.text((38, ly), ln, font=font(size, True), fill=0); ly += step
             ly += 4
+        y += BH + 10
     else:
-        d.text((38, y+48), "Nessun menù", font=font(21), fill=90)
-    y += BH + 12
+        d.rounded_rectangle([24, y, 24+tw, y+28], radius=8, fill=0)
+        d.text((36, y+4), lab, font=font(17, True), fill=255)
+        d.text((24+tw+12, y+3), "Nessun menù", font=font(20), fill=70)
+        y += 42
 
     # Weather: today
     # forecast for the middle of the slot: the image is shown for 6 hours and may be generated well before
@@ -208,12 +244,15 @@ def draw_screen(when, now, wx, events):
     h = hly["time"].index(f"{today.isoformat()}T{BANDS[when.hour // 6][3]:02d}:00")
     di = dly["time"].index(today.isoformat())
     desc, ic = wmo(hly["weather_code"][h])
-    icon(d, ic, 70, y+52, 46)
-    d.text((135, y-4), f"{round(hly['temperature_2m'][h])}°", font=font(78, True), fill=0)
-    d.text((290, y+4), f"{CFG['city']} · {desc}", font=font(22, True), fill=0)
-    d.text((290, y+36), f"Min {round(dly['temperature_2m_min'][di])}°   Max {round(dly['temperature_2m_max'][di])}°", font=font(30, True), fill=0)
-    d.text((290, y+76), f"Pioggia oggi {dly['precipitation_probability_max'][di]}% · {dly['precipitation_sum'][di]:.1f} mm", font=font(18), fill=40)
-    y += 112
+    icon(d, ic, 70, y+36, 39)
+    d.text((135, y-10), f"{round(hly['temperature_2m'][h])}°", font=font(76, True), fill=0)
+    band = BANDS[when.hour // 6]
+    d.text((26, y+80), f"Previsto {band[0].lower()}, ore {band[3]}", font=font(18, True), fill=0)
+    d.text((290, y), f"{CFG['city']} · {desc}", font=font(22, True), fill=0)
+    d.text((290, y+30), f"Min {round(dly['temperature_2m_min'][di])}°   Max {round(dly['temperature_2m_max'][di])}°", font=font(30, True), fill=0)
+    mm = dly["precipitation_sum"][di]
+    d.text((290, y+78), f"Pioggia oggi {dly['precipitation_probability_max'][di]}%" + (f" · {num(mm)} mm" if mm >= 0.1 else ""), font=font(20), fill=0)
+    y += 110
     bands = band_stats(wx, today)
     cols = [dict(bd, label=bd["name"], sub=f"{bd['a']}–{bd['b']}") for bd in bands]
     tom = dt.date.fromisoformat(dly["time"][di+1])
@@ -221,66 +260,63 @@ def draw_screen(when, now, wx, events):
                     "tmin": dly["temperature_2m_min"][di+1], "tmax": dly["temperature_2m_max"][di+1],
                     "pp": dly["precipitation_probability_max"][di+1], "mm": dly["precipitation_sum"][di+1],
                     "code": dly["weather_code"][di+1]})
-    n = len(cols); cw = (W-48)/n
+    n = len(cols); cw = (W-40)/n
     d.line([24, y, W-24, y], fill=170, width=1)
     for i, bd in enumerate(cols):
-        x0 = 24 + cw*i; cx = x0 + cw/2
-        if i: d.line([x0, y+6, x0, y+156], fill=200, width=1)
+        x0 = 20 + cw*i; cx = x0 + cw/2
+        if i: d.line([x0, y+6, x0, y+164], fill=200, width=1)
         now_in = bd["a"] <= when.hour < bd["b"]
         if now_in or bd.get("tom"):
-            d.rounded_rectangle([x0+5, y+6, x0+cw-5, y+30], radius=6, fill=0 if now_in else 255, outline=0, width=2)
-        d.text((cx, y+9), bd["label"], font=font(15, True), fill=255 if now_in else 0, anchor="ma")
-        d.text((cx, y+34), bd["sub"], font=font(14), fill=70, anchor="ma")
-        icon(d, wmo(bd["code"])[1], cx, y+82, 22)
-        d.text((cx, y+110), f"{round(bd['tmin'])}°/{round(bd['tmax'])}°", font=font(18, True), fill=0, anchor="ma")
-        d.text((cx, y+133), f"{bd['pp']}% · {bd['mm']:.1f}mm", font=font(14), fill=40, anchor="ma")
-    y += 162
+            d.rounded_rectangle([x0+3, y+5, x0+cw-3, y+31], radius=6, fill=0 if now_in else 255, outline=0, width=2)
+        d.text((cx, y+8), bd["label"], font=font(18, True), fill=255 if now_in else 0, anchor="ma")
+        d.text((cx, y+34), bd["sub"], font=font(16), fill=50, anchor="ma")
+        icon(d, wmo(bd["code"])[1], cx, y+78, 22)
+        d.text((cx, y+101), trange(bd["tmin"], bd["tmax"]), font=font(23, True), fill=0, anchor="ma")
+        d.text((cx, y+127), f"{bd['pp']}%", font=font(19), fill=0, anchor="ma")
+        if bd["mm"] >= 0.1: d.text((cx, y+148), f"{num(bd['mm'])} mm", font=font(16), fill=0, anchor="ma")
+    y += 170
     d.line([24, y, W-24, y], fill=0, width=3)
 
-    # Month grid (regular calendar only)
+    # Five weeks from the current one (regular calendar only)
     normal = [e for e in events if not e["prio"]]
-    by_day = {}
+    single, multi = set(), set()
     for ev in normal:
-        for day in event_days(ev): by_day.setdefault(day, []).append(ev)
-    gy = y + 8
-    d.text((24, gy), f"{MESI[today.month]} {today.year}", font=font(22, True), fill=0)
-    gy += 32
+        days = list(event_days(ev)); (multi if len(days) > 1 else single).update(days)
+    gy = y + 7
     cw = (W-48)/7
     for i, g in enumerate(GIORNI):
-        d.text((24+cw*i+cw/2, gy), g.upper(), font=font(13, True), fill=90, anchor="ma")
-    gy += 19
-    weeks = calendar.Calendar(0).monthdayscalendar(today.year, today.month)
-    rh = 25
-    for wk in weeks:
-        for i, dn in enumerate(wk):
-            if not dn: continue
-            cx = 24 + cw*i + cw/2; day = dt.date(today.year, today.month, dn)
-            if day == today:
-                d.rounded_rectangle([cx-18, gy-2, cx+18, gy+rh-4], radius=7, fill=0)
-                d.text((cx, gy), str(dn), font=font(20, True), fill=255, anchor="ma")
-            else:
-                d.text((cx, gy), str(dn), font=font(20), fill=150 if day < today else 0, anchor="ma")
-            if day in by_day:
-                d.ellipse([cx-3, gy+rh-6, cx+3, gy+rh], fill=255 if day == today else 0)
-        gy += rh
-    d.line([24, gy+2, W-24, gy+2], fill=0, width=3)
+        d.text((24+cw*i+cw/2, gy), g.upper(), font=font(16, True), fill=70, anchor="ma")
+    gy += 21
+    rh = 30
+    monday = today - dt.timedelta(days=today.weekday())
+    for k in range(35):
+        day = monday + dt.timedelta(days=k); col = k % 7
+        x0 = 24 + cw*col; cx = x0 + cw/2
+        label = f"{day.day} {MESI_BREVI[day.month]}" if day.day == 1 else str(day.day)
+        f = font(20, day == today or day.day == 1)
+        if day == today:
+            hw = max(18, d.textlength(label, font=f)/2 + 7)
+            d.rounded_rectangle([cx-hw, gy-2, cx+hw, gy+21], radius=7, fill=0)
+        d.text((cx, gy), label, font=f, fill=255 if day == today else 150 if day < today else 0, anchor="ma")
+        # events under the number: a line through the days of a long one, a dot for the others
+        my = gy + 25
+        if day in multi:
+            one = dt.timedelta(days=1)
+            d.rectangle([x0 if day - one in multi else cx-12, my-1, x0+cw if day + one in multi else cx+12, my+1], fill=150 if day < today else 0)
+        if day in single: d.ellipse([cx-4, my-4, cx+4, my+4], fill=150 if day < today else 0)
+        if col == 6: gy += rh
+    d.line([24, gy+3, W-24, gy+3], fill=0, width=3)
 
     # Upcoming events (regular calendar)
-    ey = gy + 8
-    d.text((24, ey), "Prossimi eventi", font=font(20, True), fill=0)
-    ey += 30
-    shown = 0; last_day = None
-    for day in sorted(k for k in by_day if k >= today):
-        for ev in by_day[day]:
-            if ey > H - 28: break
-            if day != last_day:
-                label = "Oggi" if day == today else ("Domani" if day == today + dt.timedelta(days=1) else f"{GIORNI[day.weekday()].capitalize()} {day.day}/{day.month}")
-                d.text((24, ey), label, font=font(16, True), fill=70); last_day = day
-            t = "" if ev["allday"] else ev["start"].strftime("%H:%M") + "  "
-            d.text((130, ey-1), fit(d, t + ev["title"], font(18), W-24-130), font=font(18), fill=0)
-            ey += 25; shown += 1
-    if shown == 0:
-        d.text((24, ey), "Nessun evento in programma", font=font(18), fill=90)
+    ey = gy + 10
+    rows = upcoming(normal, today)
+    for label, title in rows:
+        if ey > H - 44: break   # the last 20 px are for the Kindle's low battery notice
+        d.text((24, ey+1), label, font=font(18, True), fill=0)
+        d.text((150, ey), fit(d, title, font(20), W-24-150), font=font(20), fill=0)
+        ey += 27
+    if not rows:
+        d.text((24, ey), "Nessun evento in programma", font=font(20), fill=70)
     # Quantize to 16 greys, save
     full = Image.new("L", (W, H + TOP), 255)
     full.paste(img, (0, TOP))
